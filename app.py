@@ -1,5 +1,5 @@
 from flask import Flask, request, redirect, url_for, render_template_string, session, jsonify
-import requests, re, random, os, json, html
+import requests, re, random, os, json, html, time
 from html.parser import HTMLParser
 from urllib.parse import urlparse
 
@@ -503,14 +503,72 @@ def find_otp(text):
     return m[0] if m else None
 
 
-def get_mailbox(email):
-    res = requests.get(API_MAILBOX, params={'address': email}, timeout=10)
-    data = res.json()
-    return data.get('messages', []), data.get('count', 0)
+MAILBOX_CACHE_TTL = 20
+MESSAGE_CACHE_TTL = 3600
+MAILBOX_CACHE = {}
+MESSAGE_CACHE = {}
 
 
-def get_message(email, msg_id):
-    msg = requests.get(API_MESSAGE.format(msg_id), params={'mailbox': email}, timeout=10).json()
+class CatchMailRateLimitError(Exception):
+    def __init__(self, retry_after=20, detail=''):
+        super().__init__(detail or f'Rate limit exceeded. Retry after {retry_after}s.')
+        self.retry_after = retry_after
+        self.detail = detail
+
+
+class CatchMailError(Exception):
+    def __init__(self, status_code=500, detail=''):
+        super().__init__(detail or f'CatchMail HTTP {status_code}')
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _parse_catchmail_error(res):
+    detail = ''
+    try:
+        payload = res.json()
+        if isinstance(payload, dict):
+            detail = str(payload.get('detail') or payload.get('error') or '')
+    except Exception:
+        detail = ''
+    if not detail:
+        detail = f'CatchMail HTTP {res.status_code}'
+    retry_after = 20
+    raw_ra = res.headers.get('Retry-After') if hasattr(res, 'headers') and res.headers else None
+    if raw_ra:
+        try:
+            retry_after = max(1, min(60, int(float(str(raw_ra).strip()))))
+        except Exception:
+            retry_after = 20
+    return retry_after, detail
+
+
+def _set_cache(cache, key, value, max_size):
+    if key not in cache and len(cache) >= max_size:
+        try:
+            cache.pop(next(iter(cache)))
+        except StopIteration:
+            pass
+    cache[key] = value
+
+
+def _get_cached_mailbox(email):
+    entry = MAILBOX_CACHE.get(email)
+    if entry and (time.time() - entry[0]) < MAILBOX_CACHE_TTL:
+        return entry[1], entry[2]
+    return None
+
+
+def _get_cached_message(email, msg_id):
+    if not email or not msg_id:
+        return None
+    entry = MESSAGE_CACHE.get((email, msg_id))
+    if entry and (time.time() - entry[0]) < MESSAGE_CACHE_TTL:
+        return entry[1]
+    return None
+
+
+def _process_message(msg):
     body_text, body_html = get_body_parts(msg)
     sanitized_html = sanitize_email_html(body_html) if body_html else ''
     msg['_body_text'] = body_text
@@ -520,14 +578,79 @@ def get_message(email, msg_id):
     return msg
 
 
-def build_inbox_data(email):
+def get_mailbox(email, force=False):
+    if not force:
+        cached = _get_cached_mailbox(email)
+        if cached is not None:
+            return cached
+    res = requests.get(API_MAILBOX, params={'address': email}, timeout=10)
+    if res.status_code == 429:
+        retry_after, detail = _parse_catchmail_error(res)
+        raise CatchMailRateLimitError(retry_after, detail)
+    if not res.ok:
+        _, detail = _parse_catchmail_error(res)
+        raise CatchMailError(res.status_code, detail)
+    data = res.json()
+    if not isinstance(data, dict):
+        raise CatchMailError(res.status_code, 'Phản hồi CatchMail không hợp lệ.')
+    messages = data.get('messages', []) or []
+    count = data.get('count', len(messages))
+    _set_cache(MAILBOX_CACHE, email, (time.time(), messages, count), 100)
+    return messages, count
+
+
+def get_message(email, msg_id):
+    cached = _get_cached_message(email, msg_id)
+    if cached is not None:
+        return cached
+    res = requests.get(API_MESSAGE.format(msg_id), params={'mailbox': email}, timeout=10)
+    if res.status_code == 429:
+        retry_after, detail = _parse_catchmail_error(res)
+        raise CatchMailRateLimitError(retry_after, detail)
+    if not res.ok:
+        _, detail = _parse_catchmail_error(res)
+        raise CatchMailError(res.status_code, detail)
+    msg = res.json()
+    if not isinstance(msg, dict):
+        raise CatchMailError(res.status_code, 'Phản hồi CatchMail không hợp lệ.')
+    _process_message(msg)
+    _set_cache(MESSAGE_CACHE, (email, msg_id), (time.time(), msg), 200)
+    return msg
+
+
+def build_inbox_data(email, fetch_remote=True):
+    if not fetch_remote:
+        return {
+            'email': email, 'messages': [], 'count': 0,
+            'selected_id': None, 'selected_message': None,
+            'error': None, 'rate_limited': False, 'retry_after': 0,
+            'pending_message': False, 'deferred': True,
+        }
     try:
         messages, count = get_mailbox(email)
         selected_id = messages[0].get('id') if messages else None
-        selected_message = get_message(email, selected_id) if selected_id else None
-        return {'email': email, 'messages': messages, 'count': count, 'selected_id': selected_id, 'selected_message': selected_message, 'error': None}
+        selected_message = _get_cached_message(email, selected_id) if selected_id else None
+        return {
+            'email': email, 'messages': messages, 'count': count,
+            'selected_id': selected_id, 'selected_message': selected_message,
+            'error': None, 'rate_limited': False, 'retry_after': 0,
+            'pending_message': bool(selected_id and not selected_message),
+            'deferred': False,
+        }
+    except CatchMailRateLimitError as e:
+        return {
+            'email': email, 'messages': [], 'count': 0,
+            'selected_id': None, 'selected_message': None,
+            'error': None, 'rate_limited': True, 'retry_after': e.retry_after,
+            'pending_message': False, 'deferred': False,
+        }
     except Exception as e:
-        return {'email': email, 'messages': [], 'count': 0, 'selected_id': None, 'selected_message': None, 'error': str(e)}
+        return {
+            'email': email, 'messages': [], 'count': 0,
+            'selected_id': None, 'selected_message': None,
+            'error': str(e), 'rate_limited': False, 'retry_after': 0,
+            'pending_message': False, 'deferred': False,
+        }
 
 HTML = r'''
 <!doctype html>
@@ -536,7 +659,7 @@ HTML = r'''
 <meta charset="utf-8">
 <title>CatchMail Realtime Inbox Tool</title>
 <style>
-*{box-sizing:border-box}body{font-family:Arial,sans-serif;max-width:1180px;margin:24px auto;padding:0 16px;background:#fafafa;color:#111}input,button{padding:10px;font-size:15px}button{cursor:pointer;border:1px solid #bbb;background:white;border-radius:5px}button:hover{background:#f2f2f2}.box{border:1px solid #ddd;border-radius:10px;padding:16px;margin:16px 0;background:white}.admin-only{border-color:#c6a700;background:#fffdf0}.error{color:#b00020;font-weight:bold}.ok{color:green;font-weight:bold}.small{color:#666;font-size:13px}.otp{font-size:26px;font-weight:bold;color:#d00}.input-row{display:flex;gap:8px}.input-row input{flex:1}.generated-table{width:100%;border-collapse:collapse;margin-top:10px}.generated-table th,.generated-table td{border:1px solid #ddd;padding:10px}.generated-table th{background:#f1f1f1}.generated-email{font-weight:bold}.notice{border:1px solid #d8d8d8;background:white;padding:14px;border-radius:10px;margin:14px 0}.inline-inbox-section{margin-top:18px}.inbox-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}.mailbox-card{border:1px solid #d8d8d8;border-radius:10px;background:#fff;overflow:hidden}.mailbox-top{text-align:center;padding:16px;border-bottom:1px solid #ddd;background:#fbfbfb}.email-line{display:flex;justify-content:center;align-items:center;margin:8px 0}.email-box{border:1px solid #ccc;padding:10px;min-width:300px;font-weight:bold;background:white;overflow-wrap:anywhere}.refresh-line{display:flex;justify-content:center;gap:10px;align-items:center;margin-top:8px}.live-dot{display:inline-block;width:9px;height:9px;background:#00b894;border-radius:50%;margin-right:5px}.inbox-wrap{display:grid;grid-template-columns:38% 62%;min-height:330px}.inbox-list{border-right:1px solid #ddd;max-height:620px;overflow-y:auto}.inbox-title{padding:10px;border-bottom:1px solid #ddd;font-size:18px;background:#fff;position:sticky;top:0}.message-item{display:block;padding:10px;border-bottom:1px solid #eee;color:#111;text-decoration:none;cursor:pointer}.message-item:hover{background:#f5f5f5}.message-item.active{background:#eef5ff}.subject{font-weight:bold;font-size:15px;margin-bottom:4px}.from{color:#06c;font-size:13px;margin-bottom:4px;overflow-wrap:anywhere}.snippet{color:#555;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.message-view{padding:12px;max-height:620px;overflow-y:auto}.message-head{border-bottom:1px solid #ddd;padding-bottom:10px;margin-bottom:10px}.message-head h3{margin-top:0}.action-links-box{margin-top:10px;padding:10px;border:1px solid #b6d4fe;background:#f0f6ff;border-radius:8px}.action-links-title{font-weight:bold;font-size:13px;margin-bottom:8px;color:#084298}.action-link-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}.action-link-row:last-child{margin-bottom:0}.action-btn{display:inline-block;padding:8px 14px;background:#1677ff;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;font-size:14px}.action-btn:hover{background:#0958d9}.copy-link-btn{padding:7px 10px;font-size:13px}.action-link-url{font-size:12px;color:#555;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;word-break:break-all}.body-header{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:10px 0 8px}.body-header h4{margin:0}.body-tabs{display:flex;gap:6px}.body-tab-btn{padding:5px 10px;font-size:12px}.body-tab-btn.active{background:#111;color:#fff;border-color:#111}.email-frame{width:100%;height:420px;border:1px solid #ddd;border-radius:6px;background:#fff;display:block}.body-box{border:1px solid #ddd;padding:10px;min-height:150px;white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;font-size:13px}.body-box a{color:#06c;word-break:break-all}@media(max-width:980px){.inbox-grid{grid-template-columns:1fr}}@media(max-width:700px){.input-row{flex-direction:column}.inbox-wrap{grid-template-columns:1fr}.inbox-list{border-right:0;border-bottom:1px solid #ddd}}
+*{box-sizing:border-box}body{font-family:Arial,sans-serif;max-width:1180px;margin:24px auto;padding:0 16px;background:#fafafa;color:#111}input,button{padding:10px;font-size:15px}button{cursor:pointer;border:1px solid #bbb;background:white;border-radius:5px}button:hover{background:#f2f2f2}.box{border:1px solid #ddd;border-radius:10px;padding:16px;margin:16px 0;background:white}.admin-only{border-color:#c6a700;background:#fffdf0}.error{color:#b00020;font-weight:bold}.rate-notice{background:#fff8e1;border:1px solid #ffe082;color:#7a4f01;padding:10px 12px;border-radius:6px;font-size:13px;margin:8px 0}.ok{color:green;font-weight:bold}.small{color:#666;font-size:13px}.otp{font-size:26px;font-weight:bold;color:#d00}.input-row{display:flex;gap:8px}.input-row input{flex:1}.generated-table{width:100%;border-collapse:collapse;margin-top:10px}.generated-table th,.generated-table td{border:1px solid #ddd;padding:10px}.generated-table th{background:#f1f1f1}.generated-email{font-weight:bold}.notice{border:1px solid #d8d8d8;background:white;padding:14px;border-radius:10px;margin:14px 0}.inline-inbox-section{margin-top:18px}.inbox-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}.mailbox-card{border:1px solid #d8d8d8;border-radius:10px;background:#fff;overflow:hidden}.mailbox-top{text-align:center;padding:16px;border-bottom:1px solid #ddd;background:#fbfbfb}.email-line{display:flex;justify-content:center;align-items:center;margin:8px 0}.email-box{border:1px solid #ccc;padding:10px;min-width:300px;font-weight:bold;background:white;overflow-wrap:anywhere}.refresh-line{display:flex;justify-content:center;gap:10px;align-items:center;margin-top:8px}.live-dot{display:inline-block;width:9px;height:9px;background:#00b894;border-radius:50%;margin-right:5px}.inbox-wrap{display:grid;grid-template-columns:38% 62%;min-height:330px}.inbox-list{border-right:1px solid #ddd;max-height:620px;overflow-y:auto}.inbox-title{padding:10px;border-bottom:1px solid #ddd;font-size:18px;background:#fff;position:sticky;top:0}.message-item{display:block;padding:10px;border-bottom:1px solid #eee;color:#111;text-decoration:none;cursor:pointer}.message-item:hover{background:#f5f5f5}.message-item.active{background:#eef5ff}.subject{font-weight:bold;font-size:15px;margin-bottom:4px}.from{color:#06c;font-size:13px;margin-bottom:4px;overflow-wrap:anywhere}.snippet{color:#555;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.message-view{padding:12px;max-height:620px;overflow-y:auto}.message-head{border-bottom:1px solid #ddd;padding-bottom:10px;margin-bottom:10px}.message-head h3{margin-top:0}.action-links-box{margin-top:10px;padding:10px;border:1px solid #b6d4fe;background:#f0f6ff;border-radius:8px}.action-links-title{font-weight:bold;font-size:13px;margin-bottom:8px;color:#084298}.action-link-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}.action-link-row:last-child{margin-bottom:0}.action-btn{display:inline-block;padding:8px 14px;background:#1677ff;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;font-size:14px}.action-btn:hover{background:#0958d9}.copy-link-btn{padding:7px 10px;font-size:13px}.action-link-url{font-size:12px;color:#555;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;word-break:break-all}.body-header{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:10px 0 8px}.body-header h4{margin:0}.body-tabs{display:flex;gap:6px}.body-tab-btn{padding:5px 10px;font-size:12px}.body-tab-btn.active{background:#111;color:#fff;border-color:#111}.email-frame{width:100%;height:420px;border:1px solid #ddd;border-radius:6px;background:#fff;display:block}.body-box{border:1px solid #ddd;padding:10px;min-height:150px;white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;font-size:13px}.body-box a{color:#06c;word-break:break-all}@media(max-width:980px){.inbox-grid{grid-template-columns:1fr}}@media(max-width:700px){.input-row{flex-direction:column}.inbox-wrap{grid-template-columns:1fr}.inbox-list{border-right:0;border-bottom:1px solid #ddd}}
 </style>
 </head>
 <body>
@@ -580,18 +703,22 @@ HTML = r'''
 </div>
 <p class="small">Tool chỉ đọc được email thuộc domain đã trỏ MX về CatchMail.</p>
 <script>
-const POLL_INTERVAL_MS=3000;
+const POLL_INTERVAL_MS=22000;
+const MSG_CACHE={};
 async function copyText(t,btn){try{await navigator.clipboard.writeText(t)}catch(e){const ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove()}if(btn){const old=btn.dataset.origLabel||btn.textContent;btn.dataset.origLabel=old;btn.textContent='Đã copy!';clearTimeout(btn._copyTimer);btn._copyTimer=setTimeout(()=>{btn.textContent=old},1500)}}
 function esc(t){if(t===null||t===undefined)return '';return String(t).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#039;')}
 function linkifyText(t){if(!t)return '';const s=String(t);const re=/https?:\/\/[^\s<>"'\)\]]+/g;let out='',last=0,m;while((m=re.exec(s))!==null){const raw=m[0];const url=raw.replace(/[.,;:!?]+$/,'');const trail=raw.slice(url.length);out+=esc(s.slice(last,m.index));const eu=esc(url);out+=`<a href="${eu}" target="_blank" rel="noopener noreferrer">${eu}</a>${esc(trail)}`;last=m.index+raw.length}out+=esc(s.slice(last));return out}
 function toggleBodyMode(btn,mode){const view=btn.closest('.message-view');if(!view)return;const frame=view.querySelector('.email-frame');const box=view.querySelector('.body-box');view.querySelectorAll('.body-tab-btn').forEach(b=>b.classList.toggle('active',b.dataset.mode===mode));if(frame)frame.style.display=mode==='html'?'block':'none';if(box)box.style.display=mode==='text'?'block':'none'}
-async function fetchJson(url){const r=await fetch(url,{cache:'no-store'});return await r.json()}
+async function fetchResJson(url){const r=await fetch(url,{cache:'no-store'});let data={};try{data=await r.json()}catch(e){}return {status:r.status,ok:r.ok,data}}
 function itemHtml(msg,activeId){const a=msg.id===activeId?'active':'';return `<div class="message-item ${a}" data-message-id="${esc(msg.id)}"><div class="subject">${esc(msg.subject||'(No subject)')}</div><div class="from">${esc(msg.from||'')}</div><div class="snippet">${esc(msg.date||'')} · Size: ${esc(msg.size||'')}</div></div>`}
 function emptyView(){return `<h3>Chưa có mail</h3><p>Email này chưa nhận được mail nào.</p>`}
+function setPollStatus(card,text,isError=false){const el=card.querySelector('.poll-status');if(!el)return;el.textContent=text||'';el.style.color=isError?'#b00020':'#666'}
+function clearCardPoll(card){if(card._pollTimer){clearTimeout(card._pollTimer);card._pollTimer=null}if(card._pollCountdown){clearInterval(card._pollCountdown);card._pollCountdown=null}}
+function schedulePoll(card,delayMs=POLL_INTERVAL_MS,prefix='Tự cập nhật sau'){clearCardPoll(card);let secs=Math.max(1,Math.ceil(delayMs/1000));setPollStatus(card,`${prefix} ${secs}s`);card._pollCountdown=setInterval(()=>{secs-=1;if(secs<=0){clearInterval(card._pollCountdown);card._pollCountdown=null;return}setPollStatus(card,`${prefix} ${secs}s`)},1000);card._pollTimer=setTimeout(()=>refreshCard(card,true,false),delayMs)}
 function viewHtml(msg){if(!msg)return emptyView();let otp='';if(msg.otp){otp=`<p>OTP:</p><p class="otp">${esc(msg.otp)}</p><button type="button" data-copy="${esc(msg.otp)}" onclick="copyText(this.dataset.copy,this)">Copy OTP</button>`}let linksHtml='';if(msg.links&&msg.links.length){const rows=msg.links.map(l=>`<div class="action-link-row"><a class="action-btn" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.label||'Mở liên kết')} ↗</a><button type="button" class="copy-link-btn" data-copy="${esc(l.url)}" onclick="copyText(this.dataset.copy,this)">Copy link</button><span class="action-link-url" title="${esc(l.url)}">${esc(l.url)}</span></div>`).join('');linksHtml=`<div class="action-links-box"><div class="action-links-title">🔗 Nút / Link xác minh phát hiện được</div>${rows}</div>`}let bodySection='';if(msg.body_html){bodySection=`<div class="body-header"><h4>Nội dung mail</h4><div class="body-tabs"><button type="button" class="body-tab-btn active" data-mode="html" onclick="toggleBodyMode(this,'html')">HTML (có nút)</button><button type="button" class="body-tab-btn" data-mode="text" onclick="toggleBodyMode(this,'text')">Text thuần</button></div></div><iframe class="email-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" srcdoc="${esc(msg.body_html)}"></iframe><div class="body-box" style="display:none">${linkifyText(msg.body||'')}</div>`}else{bodySection=`<div class="body-header"><h4>Nội dung mail</h4></div><div class="body-box">${linkifyText(msg.body||'')}</div>`}return `<div class="message-head"><h3>${esc(msg.subject||'(No subject)')}</h3><p><b>From:</b> ${esc(msg.from||'')}</p><p><b>Date:</b> ${esc(msg.date||'')}</p>${otp}${linksHtml}</div>${bodySection}`}
-async function loadMessage(card,msgId){const email=card.dataset.email;const view=card.querySelector('.message-view');view.innerHTML='<p>Đang tải mail...</p>';const data=await fetchJson(`/api/message?email=${encodeURIComponent(email)}&id=${encodeURIComponent(msgId)}`);if(!data.ok){view.innerHTML=`<p class="error">${esc(data.error||'Lỗi tải mail')}</p>`;return}card.dataset.selectedId=msgId;view.innerHTML=viewHtml(data.message);card.querySelectorAll('.message-item').forEach(i=>i.classList.toggle('active',i.dataset.messageId===msgId))}
-async function refreshCard(card,keepSelected=true){const email=card.dataset.email;const list=card.querySelector('.message-list-body');const count=card.querySelector('.message-count');try{const data=await fetchJson(`/api/mailbox?email=${encodeURIComponent(email)}`);if(!data.ok){list.innerHTML=`<div style="padding:14px" class="error">${esc(data.error||'Lỗi tải inbox')}</div>`;return}count.textContent=data.count;if(!data.messages.length){list.innerHTML='<div style="padding:14px">❌ Chưa có mail nào.</div>';card.querySelector('.message-view').innerHTML=emptyView();return}const ids=data.messages.map(m=>m.id);let selected=(keepSelected&&ids.includes(card.dataset.selectedId))?card.dataset.selectedId:data.messages[0].id;list.innerHTML=data.messages.map(m=>itemHtml(m,selected)).join('');list.querySelectorAll('.message-item').forEach(i=>i.addEventListener('click',()=>loadMessage(card,i.dataset.messageId)));if(card.dataset.selectedId!==selected){await loadMessage(card,selected)}}catch(e){list.innerHTML=`<div style="padding:14px" class="error">Lỗi realtime: ${esc(e)}</div>`}}
-function setupRealtime(){document.querySelectorAll('.mailbox-card[data-email]').forEach(card=>{card.querySelectorAll('.message-item').forEach(i=>i.addEventListener('click',()=>loadMessage(card,i.dataset.messageId)));refreshCard(card,true);setInterval(()=>refreshCard(card,true),POLL_INTERVAL_MS)})}
+async function loadMessage(card,msgId){const email=card.dataset.email;const view=card.querySelector('.message-view');if(card._msgRetryTimer){clearTimeout(card._msgRetryTimer);card._msgRetryTimer=null}if(card._msgCountdown){clearInterval(card._msgCountdown);card._msgCountdown=null}card.dataset.selectedId=msgId;card.querySelectorAll('.message-item').forEach(i=>i.classList.toggle('active',i.dataset.messageId===msgId));const cacheKey=email+'::'+msgId;if(MSG_CACHE[cacheKey]){card.dataset.hasBody='1';view.innerHTML=viewHtml(MSG_CACHE[cacheKey]);schedulePoll(card,POLL_INTERVAL_MS);return}card.dataset.hasBody='0';view.innerHTML='<p>Đang tải nội dung mail...</p>';try{const {data}=await fetchResJson(`/api/message?email=${encodeURIComponent(email)}&id=${encodeURIComponent(msgId)}`);if(!data||!data.ok){if(data&&data.rate_limited){const waitSec=Math.max(1,Number(data.retry_after)||20);view.innerHTML=`<div class="rate-notice">⏳ CatchMail giới hạn 1 lượt/20s — tự tải nội dung mail sau <b class="msg-retry-sec">${waitSec}</b>s... <button type="button" data-msg-id="${esc(msgId)}" onclick="loadMessage(this.closest('.mailbox-card'),this.dataset.msgId)">Thử lại ngay</button></div>`;schedulePoll(card,(waitSec+23)*1000,'Tự cập nhật inbox sau');let left=waitSec;card._msgCountdown=setInterval(()=>{left-=1;const sp=view.querySelector('.msg-retry-sec');if(sp)sp.textContent=String(Math.max(0,left));if(left<=0){clearInterval(card._msgCountdown);card._msgCountdown=null}},1000);card._msgRetryTimer=setTimeout(()=>{if(card.dataset.selectedId===msgId)loadMessage(card,msgId)},(waitSec+1)*1000);return}view.innerHTML=`<p class="error">${esc((data&&data.error)||'Lỗi tải mail')}</p><button type="button" data-msg-id="${esc(msgId)}" onclick="loadMessage(this.closest('.mailbox-card'),this.dataset.msgId)">Thử lại</button>`;schedulePoll(card,POLL_INTERVAL_MS);return}MSG_CACHE[cacheKey]=data.message;card.dataset.hasBody='1';view.innerHTML=viewHtml(data.message);schedulePoll(card,POLL_INTERVAL_MS)}catch(e){view.innerHTML=`<p class="error">Lỗi tải mail: ${esc(e)}</p>`;schedulePoll(card,POLL_INTERVAL_MS,'Tự thử lại sau')}}
+async function refreshCard(card,keepSelected=true,manual=false){clearCardPoll(card);const email=card.dataset.email;const list=card.querySelector('.message-list-body');const count=card.querySelector('.message-count');if(manual)setPollStatus(card,'Đang làm mới...');try{const {data}=await fetchResJson(`/api/mailbox?email=${encodeURIComponent(email)}${manual?'&force=1':''}`);if(!data||!data.ok){if(data&&data.rate_limited){const waitSec=Math.max(1,Number(data.retry_after)||20);if(card.dataset.hasList!=='1'){list.innerHTML=`<div style="padding:14px" class="rate-notice">⏳ CatchMail giới hạn tốc độ, tự tải lại sau ${waitSec}s...</div>`}schedulePoll(card,(waitSec+1)*1000,'⏳ Giới hạn tốc độ, thử lại sau');return}setPollStatus(card,(data&&data.error)||'Lỗi tải inbox',true);schedulePoll(card,POLL_INTERVAL_MS,'Tự thử lại sau');return}card.dataset.hasList='1';count.textContent=data.count;if(!data.messages.length){list.innerHTML='<div style="padding:14px">❌ Chưa có mail nào.</div>';card.dataset.selectedId='';card.dataset.hasBody='0';card.querySelector('.message-view').innerHTML=emptyView();schedulePoll(card,POLL_INTERVAL_MS);return}const ids=data.messages.map(m=>m.id);let selected=(keepSelected&&ids.includes(card.dataset.selectedId))?card.dataset.selectedId:data.messages[0].id;list.innerHTML=data.messages.map(m=>itemHtml(m,selected)).join('');list.querySelectorAll('.message-item').forEach(i=>i.addEventListener('click',()=>loadMessage(card,i.dataset.messageId)));if(card.dataset.selectedId!==selected||card.dataset.hasBody!=='1'||manual){await loadMessage(card,selected)}else{schedulePoll(card,POLL_INTERVAL_MS)}}catch(e){setPollStatus(card,`Lỗi mạng: ${e}`,true);schedulePoll(card,POLL_INTERVAL_MS,'Lỗi mạng, thử lại sau')}}
+function setupRealtime(){const cards=Array.from(document.querySelectorAll('.mailbox-card[data-email]'));cards.forEach((card,idx)=>{card.querySelectorAll('.message-item').forEach(i=>i.addEventListener('click',()=>loadMessage(card,i.dataset.messageId)));const retryAfter=Number(card.dataset.retryAfter)||0;if(card.dataset.deferred==='1'){const delay=idx===0?0:idx*POLL_INTERVAL_MS;if(delay===0)refreshCard(card,true,false);else schedulePoll(card,delay,'Chờ tải inbox sau')}else if(retryAfter>0){schedulePoll(card,(retryAfter+1)*1000,'⏳ Giới hạn tốc độ, thử lại sau')}else if(card.dataset.selectedId&&card.dataset.hasBody!=='1'){loadMessage(card,card.dataset.selectedId)}else{schedulePoll(card,POLL_INTERVAL_MS)}})}
 document.addEventListener('DOMContentLoaded',setupRealtime);
 </script>
 </body>
@@ -599,20 +726,21 @@ document.addEventListener('DOMContentLoaded',setupRealtime);
 '''
 
 INBOX_CARD = r'''
-<div class="mailbox-card" data-email="{{ inbox.email }}" data-selected-id="{{ inbox.selected_id or '' }}">
+<div class="mailbox-card" data-email="{{ inbox.email }}" data-selected-id="{{ inbox.selected_id or '' }}" data-has-body="{{ '1' if inbox.selected_message else '0' }}" data-has-list="{{ '1' if inbox.messages else '0' }}" data-deferred="{{ '1' if inbox.deferred else '0' }}" data-retry-after="{{ inbox.retry_after or 0 }}">
 <div class="mailbox-top">
 <div class="small">Your temporary email address</div>
-<div class="email-line"><div class="email-box">{{ inbox.email }}</div><button onclick="copyText('{{ inbox.email }}')">📋 Copy</button></div>
-<div class="refresh-line"><span class="small"><span class="live-dot"></span>Realtime mỗi 3 giây</span><button type="button" onclick="refreshCard(this.closest('.mailbox-card'), false)">⟳ Refresh ngay</button></div>
+<div class="email-line"><div class="email-box">{{ inbox.email }}</div><button onclick="copyText('{{ inbox.email }}', this)">📋 Copy</button></div>
+<div class="refresh-line"><span class="small"><span class="live-dot"></span>Tự cập nhật mỗi 22 giây</span><span class="poll-status small"></span><button type="button" onclick="refreshCard(this.closest('.mailbox-card'), false, true)">⟳ Refresh ngay</button></div>
+{% if inbox.rate_limited %}<p class="rate-notice">⏳ CatchMail giới hạn tốc độ (1 lượt/20s), tự tải lại sau {{ inbox.retry_after }}s...</p>{% endif %}
 {% if inbox.error %}<p class="error">Lỗi: {{ inbox.error }}</p>{% endif %}
 </div>
 <div class="inbox-wrap">
 <div class="inbox-list"><div class="inbox-title">Inbox <span class="small">(<span class="message-count">{{ inbox.count }}</span>)</span></div><div class="message-list-body">
-{% if not inbox.messages %}<div style="padding:14px">❌ Chưa có mail nào.</div>{% endif %}
+{% if inbox.rate_limited %}<div style="padding:14px" class="rate-notice">⏳ Đang chờ tải lại danh sách mail...</div>{% elif inbox.deferred %}<div style="padding:14px" class="small">⏳ Đang chờ tải inbox...</div>{% elif not inbox.messages %}<div style="padding:14px">❌ Chưa có mail nào.</div>{% endif %}
 {% for m in inbox.messages %}<div class="message-item {% if inbox.selected_id == m.id %}active{% endif %}" data-message-id="{{ m.id }}"><div class="subject">{{ m.subject or '(No subject)' }}</div><div class="from">{{ m.from or '' }}</div><div class="snippet">{{ m.date or '' }} · Size: {{ m.size or '' }}</div></div>{% endfor %}
 </div></div>
 <div class="message-view">
-{% if inbox.selected_message %}<div class="message-head"><h3>{{ inbox.selected_message.subject or '(No subject)' }}</h3><p><b>From:</b> {{ inbox.selected_message.from or '' }}</p><p><b>Date:</b> {{ inbox.selected_message.date or '' }}</p>{% if inbox.selected_message._otp %}<p>OTP:</p><p class="otp">{{ inbox.selected_message._otp }}</p><button type="button" data-copy="{{ inbox.selected_message._otp }}" onclick="copyText(this.dataset.copy,this)">Copy OTP</button>{% endif %}{% if inbox.selected_message._action_links %}<div class="action-links-box"><div class="action-links-title">🔗 Nút / Link xác minh phát hiện được</div>{% for l in inbox.selected_message._action_links %}<div class="action-link-row"><a class="action-btn" href="{{ l.url }}" target="_blank" rel="noopener noreferrer">{{ l.label }} ↗</a><button type="button" class="copy-link-btn" data-copy="{{ l.url }}" onclick="copyText(this.dataset.copy,this)">Copy link</button><span class="action-link-url" title="{{ l.url }}">{{ l.url }}</span></div>{% endfor %}</div>{% endif %}</div>{% if inbox.selected_message._body_html %}<div class="body-header"><h4>Nội dung mail mới nhất</h4><div class="body-tabs"><button type="button" class="body-tab-btn active" data-mode="html" onclick="toggleBodyMode(this,'html')">HTML (có nút)</button><button type="button" class="body-tab-btn" data-mode="text" onclick="toggleBodyMode(this,'text')">Text thuần</button></div></div><iframe class="email-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" srcdoc="{{ inbox.selected_message._body_html }}"></iframe><div class="body-box" style="display:none">{{ linkify_text(inbox.selected_message._body_text)|safe }}</div>{% else %}<div class="body-header"><h4>Nội dung mail mới nhất</h4></div><div class="body-box">{{ linkify_text(inbox.selected_message._body_text)|safe }}</div>{% endif %}{% else %}<h3>Chưa có mail</h3><p>Email này chưa nhận được mail nào.</p>{% endif %}
+{% if inbox.selected_message %}<div class="message-head"><h3>{{ inbox.selected_message.subject or '(No subject)' }}</h3><p><b>From:</b> {{ inbox.selected_message.from or '' }}</p><p><b>Date:</b> {{ inbox.selected_message.date or '' }}</p>{% if inbox.selected_message._otp %}<p>OTP:</p><p class="otp">{{ inbox.selected_message._otp }}</p><button type="button" data-copy="{{ inbox.selected_message._otp }}" onclick="copyText(this.dataset.copy,this)">Copy OTP</button>{% endif %}{% if inbox.selected_message._action_links %}<div class="action-links-box"><div class="action-links-title">🔗 Nút / Link xác minh phát hiện được</div>{% for l in inbox.selected_message._action_links %}<div class="action-link-row"><a class="action-btn" href="{{ l.url }}" target="_blank" rel="noopener noreferrer">{{ l.label }} ↗</a><button type="button" class="copy-link-btn" data-copy="{{ l.url }}" onclick="copyText(this.dataset.copy,this)">Copy link</button><span class="action-link-url" title="{{ l.url }}">{{ l.url }}</span></div>{% endfor %}</div>{% endif %}</div>{% if inbox.selected_message._body_html %}<div class="body-header"><h4>Nội dung mail mới nhất</h4><div class="body-tabs"><button type="button" class="body-tab-btn active" data-mode="html" onclick="toggleBodyMode(this,'html')">HTML (có nút)</button><button type="button" class="body-tab-btn" data-mode="text" onclick="toggleBodyMode(this,'text')">Text thuần</button></div></div><iframe class="email-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" srcdoc="{{ inbox.selected_message._body_html }}"></iframe><div class="body-box" style="display:none">{{ linkify_text(inbox.selected_message._body_text)|safe }}</div>{% else %}<div class="body-header"><h4>Nội dung mail mới nhất</h4></div><div class="body-box">{{ linkify_text(inbox.selected_message._body_text)|safe }}</div>{% endif %}{% elif inbox.pending_message %}<div class="rate-notice">⏳ Đang tải nội dung mail mới nhất...</div>{% elif inbox.rate_limited %}<div class="rate-notice">⏳ CatchMail giới hạn tốc độ, sẽ tự tải lại sau {{ inbox.retry_after }}s...</div>{% else %}<h3>Chưa có mail</h3><p>Email này chưa nhận được mail nào.</p>{% endif %}
 </div>
 </div>
 </div>
@@ -624,7 +752,7 @@ app.jinja_env.globals.update(render_inbox_card=render_inbox_card, linkify_text=l
 
 def render(**kwargs):
     generated_emails = session.get('generated_emails')
-    generated_inboxes = [build_inbox_data(i['email']) for i in generated_emails] if generated_emails else []
+    generated_inboxes = [build_inbox_data(i['email'], fetch_remote=False) for i in generated_emails] if generated_emails else []
     defaults = dict(domains=load_domains(), generated_emails=generated_emails, generated_inboxes=generated_inboxes, generate_error=None, error=None, admin=session.get('admin', False), inbox_email=None, single_inbox=None)
     defaults.update(kwargs)
     return render_template_string(HTML, **defaults)
@@ -670,10 +798,15 @@ def api_mailbox():
         return jsonify({'ok': False, 'error': 'Email sai.'}), 400
     if not is_allowed_domain(email):
         return jsonify({'ok': False, 'error': 'Domain chưa được admin cho phép.'}), 403
+    force = request.args.get('force') == '1'
     try:
-        messages, count = get_mailbox(email)
+        messages, count = get_mailbox(email, force=force)
         safe = [{'id':m.get('id',''), 'mailbox':m.get('mailbox',''), 'from':m.get('from',''), 'subject':m.get('subject',''), 'date':m.get('date',''), 'size':m.get('size','')} for m in messages]
         return jsonify({'ok': True, 'email': email, 'count': count, 'messages': safe})
+    except CatchMailRateLimitError as e:
+        return jsonify({'ok': False, 'rate_limited': True, 'retry_after': e.retry_after, 'error': f'CatchMail giới hạn 1 lượt/20s. Tự thử lại sau {e.retry_after}s.'}), 429
+    except CatchMailError as e:
+        return jsonify({'ok': False, 'error': e.detail}), 502
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)}), 500
 
@@ -699,6 +832,10 @@ def api_message():
             'otp': msg.get('_otp'),
             'links': msg.get('_action_links', []),
         }})
+    except CatchMailRateLimitError as e:
+        return jsonify({'ok': False, 'rate_limited': True, 'retry_after': e.retry_after, 'error': f'CatchMail giới hạn 1 lượt/20s. Tự tải mail sau {e.retry_after}s.'}), 429
+    except CatchMailError as e:
+        return jsonify({'ok': False, 'error': e.detail}), 502
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)}), 500
 
